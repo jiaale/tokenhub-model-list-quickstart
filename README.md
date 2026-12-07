@@ -1,61 +1,131 @@
-# Discover TokenHub models before your first inference request
+# Mock two TokenHub model calls with one OpenAI SDK client
 
-Use a **regular Tencent Cloud TokenHub API key** to list model IDs and their current status in the Singapore region. This is a small, reproducible check before you configure an application or choose a model for inference.
+Use the OpenAI Python SDK to check how your application switches between Hy4 flash and DeepSeek V4.1 Flash. Both requests use the same client, base URL, and prompt. Only the `model` field changes.
 
-**Scope:** This guide checks `GET /v1/models`. It does not send a prompt, activate a model, claim a trial, purchase a plan, or verify that inference is available to your account.
+The SDK builds real Chat Completions request objects. A local mock intercepts them and supplies simulated responses. After installing the packages, you can run the example offline without a TokenHub account, API key, or billing setup.
 
-## What you need
-
-- A Tencent Cloud account with a regular TokenHub API key in the Singapore region. Create or manage one in the [API Key console](https://console.tencentcloud.com/tokenhub/apikey).
-- Python 3.10 or later. The script uses only the standard library.
-- Network access to `https://tokenhub-intl.tencentcloudmaas.com`.
-
-**Do not use a Personal Token Plan key** (often prefixed `sk-tp-`) for this request. Token Plan is a separate subscription and endpoint route for supported AI tools. See the [official Token Plan overview](https://www.tencentcloud.com/document/product/1300/81315) if that is what you intend to use.
-
-## Run the check
-
-Clone this repository, then enter the key through a hidden prompt:
+## 1. Install the SDK
 
 ```bash
-python3 list_models.py --prompt-key --model hy4-flash
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install "openai==3.65.0" "httpx2==2.18.0"
 ```
 
-Alternatively, if your shell already has `TOKENHUB_API_KEY` set, omit `--prompt-key`. To inspect every returned model ID and status:
+On Windows PowerShell, activate the environment with `.venv\Scripts\Activate.ps1`. The example was checked with Python 3.14.2.
+
+## 2. Run both model IDs through one client
+
+Save this as `mock_tokenhub.py`. The mock checks the outgoing endpoint and message payload before returning a fixed response. The SDK sends the request through `MockTransport`, which never opens a network connection.
+
+```python
+import argparse
+import json
+
+from httpx2 import Client, MockTransport, Response
+from openai import APIStatusError, OpenAI
+
+BASE_URL = "https://tokenhub-intl.tencentcloudmaas.com/v1"
+MODELS = ("hy4-flash", "deepseek-v4.1-flash")
+MESSAGES = [{"role": "user", "content": "Reply with only the word READY."}]
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--simulate-service-error", action="store_true")
+    args = parser.parse_args()
+
+    def mock_response(request):
+        body = json.loads(request.content)
+        model = body["model"]
+        assert request.method == "POST"
+        assert str(request.url) == f"{BASE_URL}/chat/completions"
+        assert body["messages"] == MESSAGES
+        assert model in MODELS
+
+        if args.simulate_service_error and model == MODELS[1]:
+            return Response(400, json={
+                "error": {
+                    "code": "401006",
+                    "message": "Simulated service ID mismatch",
+                    "type": "gateway_error",
+                },
+            })
+
+        return Response(200, json={
+            "id": "chatcmpl-local-mock",
+            "object": "chat.completion",
+            "created": 0,
+            "model": model,
+            "choices": [{
+                "index": 0,
+                "message": {"role": "assistant", "content": "READY"},
+                "finish_reason": "stop",
+            }],
+        })
+
+    transport = MockTransport(mock_response)
+    with OpenAI(
+        api_key="local-mock-placeholder",
+        base_url=BASE_URL,
+        http_client=Client(transport=transport),
+        max_retries=0,
+    ) as client:
+        for model in MODELS:
+            result = {"source": "local_mock", "model": model}
+            try:
+                response = client.chat.completions.with_raw_response.create(
+                    model=model,
+                    messages=MESSAGES,
+                )
+                completion = response.parse()
+                result.update(http=response.status_code, text=completion.choices[0].message.content)
+            except APIStatusError as exc:
+                result.update(http=exc.status_code, error_code=exc.code)
+            print(json.dumps(result))
+
+
+if __name__ == "__main__":
+    main()
+```
 
 ```bash
-python3 list_models.py --prompt-key
+python mock_tokenhub.py
 ```
 
-The script sends a Bearer header to the [Singapore TokenHub API domain](https://www.tencentcloud.com/document/product/1300/78941) and parses the JSON response. It prints the number of entries and each selected model's `id` and `status`. It never prints the key or the raw error response.
+The following output comes from the local mock.
 
-Do not put the key in a command argument, commit it, or share it in an issue. The hidden prompt avoids storing the key in shell history.
-
-## What we observed
-
-On **November 26, 2026**, one regular API key received **HTTP 200** from the Singapore `GET /v1/models` endpoint. The response contained **121 model records**; `hy4-flash` appeared with status `online`. This is a dated observation, not a permanent model catalog or a guarantee that generation is enabled for every model or account.
-
-```text
-Model records: 121
-hy4-flash    online
+```jsonl
+{"source": "local_mock", "model": "hy4-flash", "http": 200, "text": "READY"}
+{"source": "local_mock", "model": "deepseek-v4.1-flash", "http": 200, "text": "READY"}
 ```
 
-The [official API instructions](https://www.tencentcloud.com/document/product/1300/78941) describe the authenticated model-list endpoint and the meaning of model IDs. Check the [current language-model API documentation](https://www.tencentcloud.com/document/product/1300/80632) and your console before attempting inference. Model activation, trial quota, billing, and supported protocols are separate checks.
+## 3. Try the error path
 
-## How to interpret the result
+```bash
+python mock_tokenhub.py --simulate-service-error
+```
 
-| Result | Next check |
+The first mock call still succeeds. The second shows how to capture both the HTTP status and the platform error code from an SDK exception.
+
+```jsonl
+{"source": "local_mock", "model": "hy4-flash", "http": 200, "text": "READY"}
+{"source": "local_mock", "model": "deepseek-v4.1-flash", "http": 400, "error_code": "401006"}
+```
+
+This exercise verifies request construction, switching model IDs, response parsing, and error handling. A live call is needed to verify that a specific inference service accepts requests for your account.
+
+## If you later connect to TokenHub
+
+Use a regular TokenHub API key through `TOKENHUB_API_KEY`, remove the mock HTTP client, and verify that both inference services show **Running** in the Singapore console. Pass the regular key explicitly as `api_key=os.environ["TOKENHUB_API_KEY"]` after importing `os`. Check available quota and billing before sending requests. The existing [model-list script](list_models.py) can look up catalog IDs once you have a key. [API setup](https://www.tencentcloud.com/document/product/1300/78941) · [Model IDs and supported protocols](https://www.tencentcloud.com/document/product/1300/80632)
+
+| Live API result | Where to look |
 | --- | --- |
-| `hy4-flash\tonline` | The platform listed this model as online. Check activation, quota, billing, and the intended inference protocol before sending a prompt. |
-| Model absent or not `online` | Verify the region and current model ID in the console and official model list. |
-| HTTP 401 | Check that the Bearer key is a valid regular API key for this endpoint. Do not paste it into an issue. |
-| TLS certificate error | Restore your system or Python CA certificates. Do not disable certificate verification. |
+| `401006` | Compare the request's `model` value with the service ID in **Online Inference**, then check the service status. |
+| HTTP 401 | Check the regular key, its validity, and the region in the base URL. |
+| HTTP 402 | Check service activation, trial quota, and billing status. |
+| HTTP 429 | Reduce request frequency and follow `Retry-After` when present. |
 
-For a different region, use the domain documented for that region. Do not mix a key, region, and endpoint from different configurations.
+See the [TokenHub error reference](https://www.tencentcloud.com/document/product/1300/82348) for the full status and code mapping. The [TokenHub product page](https://www.tencentcloud.com/act/pro/tokenhub?fromSource=intl.25923849.25923849.25923849&utm_medium=cpc&utm_id=intl.25923849.25923849.25923849) lists access options and includes GitHub campaign tracking.
 
-## Next step
-
-If you need application API access, review [TokenHub's product page](https://www.tencentcloud.com/act/pro/tokenhub?fromSource=intl.25923849.25923849.25923849&utm_medium=cpc&utm_id=intl.25923849.25923849.25923849) and the official [API usage instructions](https://www.tencentcloud.com/document/product/1300/78941). The product link contains GitHub-channel campaign attribution; it is not an API endpoint. Confirm your account's activation, free resources, and billing settings before making generation calls.
-
-## Maintainer and test status
-
-This repository is maintained on a personal GitHub account for Tencent Cloud developer education and promotion. It is not an official support channel. The model-list request above was tested on November 26, 2026; a live inference request and third-party tool integration were **not** tested for this guide. Please report documentation issues without sharing keys, account IDs, or unredacted responses.
+This repository uses a personal GitHub account to publish educational and promotional examples for Tencent Cloud.
